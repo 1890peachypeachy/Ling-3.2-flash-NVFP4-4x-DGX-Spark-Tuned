@@ -1,0 +1,11 @@
+FROM vllm/vllm-openai:nightly-eff4de9be3c901c6ad12cb651de64e4b10ced219
+ENV SPARKNET_ROCE_CACHE_DIR=/opt/sparknet/roce \
+    VLLM_USE_RUST_FRONTEND=0 \
+    VLLM_NO_USAGE_STATS=1
+RUN apt-get update && apt-get install -y --no-install-recommends git gcc libibverbs-dev && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --branch v0.6.0 https://github.com/christopherowen/dgx-spark-networking.git /opt/sparknet \
+    && pip install --no-cache-dir --no-deps -e /opt/sparknet \
+    && python3 -c 'from sparknet.oneshot._proxy import load; print("sparknet proxy ABI:", load().roce_abi_version())'
+COPY pyproject.toml /opt/ling32_sparknet/pyproject.toml
+COPY ling32_sparknet /opt/ling32_sparknet/ling32_sparknet
+RUN pip install --no-cache-dir --no-deps --no-build-isolation -e /opt/ling32_sparknet

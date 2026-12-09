@@ -51,3 +51,15 @@ With 5–7 live concurrent agents (~80–105K context each), `MAX_BATCHED=16384`
 1. Cut max decode-stall per chunk by **4×**.
 2. Kept prefill activation tiles **L2-cache resident** on GB10, lifting 18.8K cold prefill to our **all-time record `1,745.6 tok/s`** (`10.77s`, **3.67× upstream**).
 3. Freed ~2.5 GiB of workspace/graph RAM, expanding the BF16 KV pool to **`1,384,588` tokens (`5.28×` 262K)**.
+
+---
+
+## Iteration 12: `sparknet v0.6.0` One-Shot RoCE Collectives (Ported from `spark-ergo`)
+
+Ported [`christopherowen/dgx-spark-networking`](https://github.com/christopherowen/dgx-spark-networking) (`sparknet v0.6.0`) via a minimal `vllm.general_plugins` hook (`docker/ling32_sparknet/__init__.py`) inspired by [`mjjjjaazing/spark-ergo`](https://github.com/mjjjjaazing/spark-ergo):
+
+| Iter | Key Config Changes | C1 Mean | 18.8K Cold PF | 18.8K Warm TTFT | C=4 | C=8 | C=16 | KV Pool | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **v12a** | `VLLM_USE_RUST_FRONTEND=1` + `sparknet` | — | — | — | — | — | — | — | **REJECTED** (`RustFrontend` exits at startup on `eff4de9`) |
+| **v12b** | `sparknet` `SPARKNET_ROCE_TOPOLOGY=ring4` (2-hop relay), `2 MiB` dispatch cap | `36.9` | `1,659 tok/s` | `0.64s` | `80.3` | `116.7` | `132.5` | `1.51M` | **REJECTED** (-11% to -29%: 2-hop software relay on switched fabric) |
+| **`v12c` (LIVE)** | **`sparknet` `SPARKNET_ROCE_TOPOLOGY=direct` (1-hop switched all-to-all), `TC=106`, `256 KB` AR/AG cap + subnet-aware dual-rail PyNCCL** | **`47.6`** *(JSON `50.3`!)* | **`1,758.6 tok/s`** (`10.69s`) | **`0.54s`** | **`101.0`** (`0.31s`) | **`141.2`** (`0.56s`) | **`184.1`** (`0.76s`) | **`1.49M`** (`5.69×`) | **NEW PRODUCTION CHAMPION (+14.1% C1, +10.5% C4, +8.3% C8 vs v11; +47.5% C1 & 3.70× PF vs upstream)** |
