@@ -1,0 +1,34 @@
+--- a/vllm/model_executor/layers/quantization/fp8.py
++++ b/vllm/model_executor/layers/quantization/fp8.py
+@@ -201,6 +201,31 @@
+                 )
+ 
+                 return Mxfp4MoEMethod(layer.moe_config)
++            if self.store_dtype in ("nvfp4", "nvfp4a16"):
++                # [ling32flash-nvfp4 patch] Ling-3.2-flash NVFP4 build: routed experts are
++                # NVFP4 in the compressed-tensors tensor layout (weight_packed / weight_scale /
++                # weight_global_scale [/ input_global_scale]); every other layer stays the
++                # release's 128x128 block FP8 handled by this Fp8Config.
++                from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
++                    CompressedTensorsW4A4Nvfp4MoEMethod,
++                )
++
++                use_a16 = self.store_dtype == "nvfp4a16"
++                method = CompressedTensorsW4A4Nvfp4MoEMethod(
++                    layer.moe_config, prefix, use_a16=use_a16
++                )
++                if use_a16:
++                    # A16 checkpoints carry no input scales; keep the (unused) params finite.
++                    _orig_create = method.create_weights
++
++                    def _create_weights(*args, **kwargs):
++                        _orig_create(*args, **kwargs)
++                        moe_layer = kwargs.get("layer", args[0] if args else None)
++                        moe_layer.w13_input_global_scale.data.fill_(1.0)
++                        moe_layer.w2_input_global_scale.data.fill_(1.0)
++
++                    method.create_weights = _create_weights
++                return method
+             if (
+                 envs.VLLM_FP8_MOE_REQUANT == "mxfp4"
+                 and self.weight_block_size is not None

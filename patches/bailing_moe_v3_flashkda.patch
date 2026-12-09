@@ -1,0 +1,199 @@
+--- a/vllm/model_executor/models/bailing_moe_v3.py
++++ b/vllm/model_executor/models/bailing_moe_v3.py
+@@ -49,6 +49,11 @@
+ )
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.mamba.abstract import MambaBase
++import os
++from vllm.v1.worker.workspace import (
++    current_workspace_manager,
++    is_workspace_manager_initialized,
++)
+ from vllm.model_executor.layers.mamba.kda_checkpoint import (
+     FlashKDAPrefillCheckpointExporter,
+     TritonKDACheckpointSpec,
+@@ -795,7 +800,30 @@
+             state_len=self.conv_size - 1
+         )
+         self._triton_checkpoint_spec: TritonKDACheckpointSpec | None = None
+-        if vllm_config.cache_config.enable_prefix_caching:
++        self._flashkda_buffer_specs = None
++        self._use_flashkda = (
++            os.environ.get("BAILING_FLASHKDA", "1") == "1"
++            and self.head_dim == 128
++            and self.safe_gate
++            and vllm_config.model_config.dtype == torch.bfloat16
++        )
++        if self._use_flashkda:
++            import vllm._flashkda_C  # noqa: F401
++            _T = vllm_config.scheduler_config.max_num_batched_tokens
++            _N = vllm_config.scheduler_config.max_num_seqs
++            _H, _D = self.local_num_heads, self.head_dim
++            _ws = torch.ops._flashkda_C.get_workspace_size(_T, _H, _N)
++            self._flashkda_buffer_specs = (
++                ((1, _T, _H, _D), vllm_config.model_config.dtype),
++                ((_N, _H, _D, _D), self.get_state_dtype()[1]),
++                ((_N, _H, _D, _D), self.get_state_dtype()[1]),
++                ((_ws,), torch.uint8),
++            )
++            if is_workspace_manager_initialized():
++                current_workspace_manager().get_simultaneous(
++                    *self._flashkda_buffer_specs
++                )
++        elif vllm_config.cache_config.enable_prefix_caching:
+             self._triton_checkpoint_spec = reserve_triton_kda_checkpoint_buffer(
+                 vllm_config,
+                 self.local_num_heads,
+@@ -815,7 +843,7 @@
+             compilation_config.splitting_ops.append(splitting_op)
+ 
+     def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
+-        return kda_prefill_checkpoint_alignment("triton")
++        return kda_prefill_checkpoint_alignment("flashkda" if self._use_flashkda else "triton")
+ 
+     def forward(
+         self,
+@@ -842,16 +870,22 @@
+                 ],
+                 dim=-1,
+             )
+-        beta = beta_logits.float().sigmoid().unsqueeze(0)
+-        g1 = self.f_proj(hidden_states)[0]
+-        g1 = fused_kda_gate(
+-            g1,
+-            self.A_log,
+-            self.head_dim,
+-            g_bias=self.dt_bias,
+-            lower_bound=self.lower_bound if self.safe_gate else None,
+-        )
+-        g1 = g1.unsqueeze(0)
++        if self._use_flashkda:
++            beta = beta_logits.unsqueeze(0)
++            g1 = rearrange(
++                self.f_proj(hidden_states)[0], "n (h d) -> 1 n h d", d=self.head_dim
++            )
++        else:
++            beta = beta_logits.float().sigmoid().unsqueeze(0)
++            g1 = self.f_proj(hidden_states)[0]
++            g1 = fused_kda_gate(
++                g1,
++                self.A_log,
++                self.head_dim,
++                g_bias=self.dt_bias,
++                lower_bound=self.lower_bound if self.safe_gate else None,
++            )
++            g1 = g1.unsqueeze(0)
+         g2 = rearrange(
+             self.g_proj(hidden_states)[0], "... (h d) -> ... h d", d=self.head_dim
+         )
+@@ -1106,6 +1140,15 @@
+             assert beta_spec is not None
+             assert spec_query_start_loc is not None
+             assert spec_state_indices is not None
++            if self._use_flashkda:
++                beta_spec = beta_spec.float().sigmoid()
++                g1_spec = fused_kda_gate(
++                    g1_spec.reshape(-1, self.local_num_heads * self.head_dim),
++                    self.A_log,
++                    self.head_dim,
++                    g_bias=self.dt_bias,
++                    lower_bound=self.lower_bound if self.safe_gate else None,
++                ).unsqueeze(0)
+             out_spec, _ = fused_recurrent_kda_fwd(
+                 q=q_spec.contiguous(),
+                 k=k_spec.contiguous(),
+@@ -1131,24 +1174,60 @@
+             initial_state = recurrent_state_active[state_indices].contiguous()
+             initial_state.masked_fill_(~has_initial_state[:, None, None, None], 0)
+             checkpoint = attn_metadata.checkpoint
+-            checkpoint_state, checkpoint_offsets = get_triton_kda_checkpoint_buffer(
+-                checkpoint, self._triton_checkpoint_spec, initial_state.shape[0]
+-            )
+-            out, last_state = chunk_kda(
+-                q=q,
+-                k=k,
+-                v=v,
+-                g=g1_non_spec,
+-                beta=beta_non_spec,
+-                initial_state=initial_state,
+-                output_final_state=True,
+-                use_qk_l2norm_in_kernel=True,
+-                safe_gate=self.safe_gate,
+-                lower_bound=self.lower_bound,
+-                cu_seqlens=query_start_loc,
+-                checkpoint_state=checkpoint_state,
+-                checkpoint_offsets=checkpoint_offsets,
+-            )
++            if self._use_flashkda:
++                assert self._flashkda_buffer_specs is not None
++                import vllm._flashkda_C  # noqa: F401
++                _ws_out, _fin_s, _ckpt_s, _ws = (
++                    current_workspace_manager().get_simultaneous(
++                        *self._flashkda_buffer_specs
++                    )
++                )
++                _nseq = initial_state.shape[0]
++                out = _ws_out[:, : q.shape[1]]
++                last_state = _fin_s[:_nseq]
++                checkpoint_state = _ckpt_s[:_nseq] if checkpoint is not None else None
++                checkpoint_offsets = (
++                    checkpoint.checkpoint_offsets.contiguous()
++                    if checkpoint is not None
++                    else None
++                )
++                torch.ops._flashkda_C.fwd(
++                    q.contiguous(),
++                    k.contiguous(),
++                    v.contiguous(),
++                    g1_non_spec.contiguous(),
++                    beta_non_spec,
++                    self.head_dim**-0.5,
++                    out,
++                    _ws,
++                    self.A_log.float().view(-1).contiguous(),
++                    self.dt_bias.float().view(-1, self.head_dim).contiguous(),
++                    float(self.lower_bound),
++                    initial_state.contiguous(),
++                    last_state,
++                    query_start_loc.contiguous(),
++                    checkpoint_state,
++                    checkpoint_offsets,
++                )
++            else:
++                checkpoint_state, checkpoint_offsets = get_triton_kda_checkpoint_buffer(
++                    checkpoint, self._triton_checkpoint_spec, initial_state.shape[0]
++                )
++                out, last_state = chunk_kda(
++                    q=q,
++                    k=k,
++                    v=v,
++                    g=g1_non_spec,
++                    beta=beta_non_spec,
++                    initial_state=initial_state,
++                    output_final_state=True,
++                    use_qk_l2norm_in_kernel=True,
++                    safe_gate=self.safe_gate,
++                    lower_bound=self.lower_bound,
++                    cu_seqlens=query_start_loc,
++                    checkpoint_state=checkpoint_state,
++                    checkpoint_offsets=checkpoint_offsets,
++                )
+             if checkpoint is not None:
+                 # Q, K and V keep separate inputs and conv states, so export
+                 # each window on its own; the Q call also stores the state.
+@@ -1176,6 +1255,15 @@
+             assert g1_non_spec is not None and beta_non_spec is not None
+             assert state_indices is not None
+             assert query_start_loc is not None
++            if self._use_flashkda:
++                beta_non_spec = beta_non_spec.float().sigmoid()
++                g1_non_spec = fused_kda_gate(
++                    g1_non_spec.reshape(-1, self.local_num_heads * self.head_dim),
++                    self.A_log,
++                    self.head_dim,
++                    g_bias=self.dt_bias,
++                    lower_bound=self.lower_bound if self.safe_gate else None,
++                ).unsqueeze(0)
+             out, _ = fused_recurrent_kda(
+                 q=q,
+                 k=k,
