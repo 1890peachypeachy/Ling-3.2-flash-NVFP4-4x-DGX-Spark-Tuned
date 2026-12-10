@@ -85,6 +85,7 @@ fi
 
 HF_ARGS=(); [ -n "$HF_OVERRIDES" ] && HF_ARGS=(--hf-overrides "$HF_OVERRIDES")
 SPEC_ARGS=(); [ "$MTP" != "0" ] && SPEC_ARGS=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP}")
+RC_ARGS=(); [ -n "${REASONING_CONFIG:-}" ] && RC_ARGS=(--reasoning-config "$REASONING_CONFIG")
 EP_ARGS=""; [ "$EP" = "1" ] && EP_ARGS="--enable-expert-parallel"
 EAGER_ARGS=""; [ "$EAGER" = "1" ] && EAGER_ARGS="--enforce-eager"
 if [ "$DEEPGEMM" = "1" ]; then
@@ -121,7 +122,7 @@ docker run --gpus all -d --name "$NAME" --restart no \
     --max-num-seqs "$SEQS" --max-num-batched-tokens "$MAX_BATCHED" \
     --kv-cache-dtype "$KVDTYPE" \
     --reasoning-parser ling3 --enable-auto-tool-choice --tool-call-parser ling3 \
-    "${SPEC_ARGS[@]}" "${HF_ARGS[@]}" $EP_ARGS $EAGER_ARGS $VLLM_EXTRA
+    "${SPEC_ARGS[@]}" "${HF_ARGS[@]}" "${RC_ARGS[@]}" $EP_ARGS $EAGER_ARGS $VLLM_EXTRA
 
 echo "launched $NAME rank=$NODE_RANK hf_overrides=${HF_OVERRIDES:+yes} image=$IMAGE gmu=$GMU maxlen=$MAXLEN seqs=$SEQS max_batched=$MAX_BATCHED kv=$KVDTYPE mtp=$MTP ep=$EP eager=$EAGER avail=${AVAIL_GB}GiB"
 sleep 3
